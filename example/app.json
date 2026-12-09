@@ -7,12 +7,9 @@
     "orientation": "portrait",
     "icon": "./assets/icon.png",
     "userInterfaceStyle": "light",
-    "splash": {
-      "image": "./assets/splash.png",
-      "resizeMode": "contain",
-      "backgroundColor": "#ffffff"
-    },
-    "assetBundlePatterns": ["**/*"],
+    "assetBundlePatterns": [
+      "**/*"
+    ],
     "ios": {
       "supportsTablet": true,
       "bundleIdentifier": "expo.modules.epsonepos.example",
@@ -22,7 +19,9 @@
         "NSLocalNetworkUsageDescription": "Allow $(PRODUCT_NAME) to access local network. Required to print the receipt",
         "NSLocationWhenInUseUsageDescription": "Allow $(PRODUCT_NAME) to access local network. Required to print the receipt",
         "NSBluetoothPeripheralUsageDescription": "Allow $(PRODUCT_NAME) to access bluetooth. Required to print the receipt",
-        "UISupportedExternalAccessoryProtocols": ["com.epson.escpos"],
+        "UISupportedExternalAccessoryProtocols": [
+          "com.epson.escpos"
+        ],
         "usesNonExemptEncryption": false,
         "ITSAppUsesNonExemptEncryption": false
       }
@@ -50,10 +49,22 @@
         "projectId": "47f60327-cfce-4d8f-97ef-add4d1f737df"
       }
     },
-    "runtimeVersion": "1.0.0",
+    "runtimeVersion": "2.0.0",
     "updates": {
       "url": "https://u.expo.dev/47f60327-cfce-4d8f-97ef-add4d1f737df"
     },
-    "plugins": ["expo-router"]
+    "plugins": [
+      "expo-status-bar",
+      [
+        "expo-splash-screen",
+        {
+          "image": "./assets/splash.png",
+          "resizeMode": "contain",
+          "backgroundColor": "#ffffff",
+          "imageWidth": 200
+        }
+      ],
+      "./plugins/withEpsonAndroidBuildConfig"
+    ]
   }
 }

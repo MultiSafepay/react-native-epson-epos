@@ -2,35 +2,54 @@ import {
   PrinterLanguage,
   PrinterSeriesName,
 } from "./ReactNativeEpsonEpos.types";
-import { PRINTER_LANGUAGE, PRINTER_SERIES } from "./constants";
+import {
+  DEFAULT_LANGUAGE,
+  DEFAULT_SERIES,
+  PRINTER_LANGUAGE,
+  PRINTER_SERIES_NAMES,
+} from "./constants";
 
 /**
  * @param language the language code
- * @returns the language code of the printer depeding ot the passed language param, defaults to EPOS2_LANG_EN
+ * @returns the native language value of the printer, defaults to LANG_EN
  */
 export function getPrinterLanguage(language: PrinterLanguage): number {
-  let lang;
   const selection = PRINTER_LANGUAGE[language];
   if (typeof selection === "number") {
-    lang = PRINTER_LANGUAGE[language];
-  } else {
-    console.warn("An invalid parameter of language was passed.");
-    lang = PRINTER_LANGUAGE.LANG_EN;
+    return selection;
   }
-  return lang;
+  console.warn("An invalid parameter of language was passed.");
+  return PRINTER_LANGUAGE[DEFAULT_LANGUAGE];
 }
 
-export function getPrinterSeriesByName(
-  printerName: PrinterSeriesName
-): PrinterSeriesName {
-  const keys = Object.keys(PRINTER_SERIES);
-  const seriesName = keys.find((series) => {
-    const [, , model] = series.split("_");
-    return printerName.toLowerCase().includes(model?.toLowerCase?.());
-  }) as PrinterSeriesName | undefined;
+const normalizeModel = (value: string) =>
+  value.toLowerCase().replace(/[^a-z0-9]/g, "");
 
-  return seriesName ?? "SERIES_TM_T20";
+/**
+ * Infers the printer series from the name reported by discovery
+ * (e.g. "TM-m30III" -> "SERIES_TM_M30III").
+ *
+ * The most specific (longest) model wins, so "TM-m30III" is not mistaken for
+ * a TM-m30 and "TM-L100" is not mistaken for a TS-100.
+ */
+export function getPrinterSeriesByName(
+  printerName: PrinterSeriesName | string | undefined | null,
+): PrinterSeriesName {
+  if (typeof printerName !== "string" || printerName.length === 0) {
+    return DEFAULT_SERIES;
+  }
+  const name = normalizeModel(printerName);
+  let best: PrinterSeriesName | undefined;
+  let bestLength = 0;
+  for (const series of PRINTER_SERIES_NAMES) {
+    const model = normalizeModel(series.replace(/^SERIES_/, ""));
+    if (model.length > bestLength && name.includes(model)) {
+      best = series;
+      bestLength = model.length;
+    }
+  }
+  return best ?? DEFAULT_SERIES;
 }
 
 export const sleep = (ms: number) =>
-  new Promise((resolve) => setTimeout(resolve, ms));
+  new Promise<void>((resolve) => globalThis.setTimeout(resolve, ms));

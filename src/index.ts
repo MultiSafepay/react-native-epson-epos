@@ -10,10 +10,50 @@ import {
 } from "./ReactNativeEpsonEpos.types";
 import ReactNativeEpsonEposModule from "./ReactNativeEpsonEposModule";
 import ReactNativeEpsonEposView from "./ReactNativeEpsonEposView";
-import { PRINTER_SERIES } from "./constants";
+import {
+  DEFAULT_LANGUAGE,
+  DEFAULT_SERIES,
+  getNativeSeriesValue,
+  isPrinterSeriesName,
+} from "./constants";
+import { EpsonPrinterError } from "./errors";
+import * as session from "./session";
 import { getPrinterLanguage, getPrinterSeriesByName } from "./utils";
+import { LIMITS } from "./validation";
+
 export type { PrinterPortType, PrinterLanguage, PrinterSeriesName };
 export { getPrinterSeriesByName, getPrinterLanguage };
+
+// High-level, self-healing API (recommended).
+export { PrinterManager, printerManager } from "./PrinterManager";
+export type {
+  JobResult,
+  LogLevel,
+  PrintCommand,
+  PrinterConfig,
+  PrinterManagerOptions,
+  PrinterManagerState,
+  PrinterStats,
+  PrinterStatus,
+} from "./PrinterManager";
+export type { DiscoveredPrinter } from "./session";
+export { EpsonPrinterError } from "./errors";
+export type { EpsonErrorCode } from "./errors";
+export { LIMITS } from "./validation";
+
+/**
+ * Runs a low-level call under the shared lock. Native failures are rethrown
+ * as the original native error so existing error handling keeps working;
+ * errors raised by this library (validation, timeouts) are EpsonPrinterError.
+ */
+function run<T>(task: () => Promise<T>): Promise<T> {
+  return session.lock.run(task).catch((error: unknown) => {
+    if (error instanceof EpsonPrinterError && error.cause instanceof Error) {
+      throw error.cause;
+    }
+    throw error;
+  });
+}
 
 export interface Printer {
   name?: string;
@@ -25,59 +65,66 @@ export interface Printer {
   usbSerialNumber?: string;
 }
 
+// ---------------------------------------------------------------------------
+// Low-level API
+//
+// Same signatures as previous versions. Every call is serialized with the
+// high-level API, connection state is tracked in JS (the native flag is
+// unreliable), and inputs are validated before they reach native code.
+// ---------------------------------------------------------------------------
+
+/**
+ * Sets the timeout (ms) used for discovery and for connecting.
+ * Values are clamped to the range accepted by the Epson SDK (1000..300000).
+ */
 export function setTimeout(timeout: number) {
-  ReactNativeEpsonEposModule.setTimeout(timeout);
+  const value = Number.isFinite(timeout)
+    ? Math.min(
+        LIMITS.timeoutMaxMs,
+        Math.max(LIMITS.timeoutMinMs, Math.floor(timeout)),
+      )
+    : 5000;
+  if (value !== timeout && __DEV__) {
+    console.warn(
+      `[react-native-epson-epos] setTimeout(${timeout}) clamped to ${value}ms`,
+    );
+  }
+  session.setUserTimeout(value);
 }
 
 export async function discoverPrinters(
-  portType: PrinterPortType
+  portType: PrinterPortType,
 ): Promise<Printer[]> {
-  const promise = (await ReactNativeEpsonEposModule.discoverPrinters(
-    portType
-  )) as Promise<Printer[]>;
-  const printers = await promise;
-  // MAC address should be unique: remove duplicates
-  const uniquePrinters = printers.reduce((acc: Printer[], printer: Printer) => {
-    const existingPrinter = acc.find((p) => p.mac === printer.mac);
-    if (existingPrinter) {
-      if (printer.target && printer.target.startsWith("TCPS:")) {
-        existingPrinter.target = printer.target;
-      }
-    } else {
-      acc.push(printer);
-    }
-    return acc;
-  }, []);
-  return Promise.resolve(uniquePrinters);
+  return run(() => session.discoverUnlocked(portType));
 }
 
+/** Whether the printer is connected, as tracked by this library. */
 export function printerIsConnected(): boolean {
-  return ReactNativeEpsonEposModule.printerIsConnected();
+  return session.getSnapshot().connected;
 }
 
 export function printerIsSetup(): boolean {
-  return ReactNativeEpsonEposModule.printerIsSetup();
+  return session.getSnapshot().configured;
 }
 
 /**
  * Sends raw data (ESC/POS or printer command bytes) to the printer.
- * @param data Array of numbers (bytes) to send to the printer
+ * Connects first if needed.
+ * @param data Array of integers between 0 and 255
  * @returns Promise<boolean> Resolves true if sent successfully
  */
 export async function sendRawData(data: number[]): Promise<boolean> {
-  return ReactNativeEpsonEposModule.sendRawData(data);
+  await run(() => session.sendRawDataUnlocked(data));
+  return true;
 }
 
 export async function openCashDrawer(): Promise<boolean> {
-  // ESC p 0 25 250
-  // const command = [0x1b, 0x70, 0x00, 0x19, 0xfa] as const;
-  // return sendRawData(command);
-  return ReactNativeEpsonEposModule.openCashDrawer();
+  await run(() => session.openCashDrawerUnlocked());
+  return true;
 }
 
 /**
  * Opens the cash drawer using raw ESC/POS commands.
- * This is a JavaScript implementation that uses sendRawData under the hood.
  * Sends initialization, dual pin pulse commands, and reset sequence.
  * @returns Promise<boolean> Resolves true if sent successfully
  */
@@ -113,14 +160,22 @@ interface SetupPrinterProps {
   seriesName?: PrinterSeriesName;
   language?: PrinterLanguage;
 }
-export function setupPrinter({
+
+/**
+ * Selects the printer used by the low-level API. Calling it again with the
+ * same printer keeps the existing connection.
+ */
+export async function setupPrinter({
   target,
   seriesName,
   language,
 }: SetupPrinterProps): Promise<boolean> {
-  const series = PRINTER_SERIES[seriesName ?? "SERIES_TM_T20"];
-  const lang = getPrinterLanguage(language ?? "LANG_EN");
-  return ReactNativeEpsonEposModule.setupPrinter(target, series, lang);
+  const series = isPrinterSeriesName(seriesName) ? seriesName : DEFAULT_SERIES;
+  const lang = getPrinterLanguage(language ?? DEFAULT_LANGUAGE);
+  await run(() =>
+    session.setupUnlocked(target, getNativeSeriesValue(series), lang, series),
+  );
+  return true;
 }
 
 type BluetoothStatus =
@@ -168,117 +223,69 @@ interface PermissionsSettings {
 
 export async function pairingBluetoothPrinter(): Promise<BluetoothPrinterResponse> {
   if (Platform.OS === "ios") {
-    return new Promise((resolve, reject) => {
-      ReactNativeEpsonEposModule.pairingBluetoothPrinter()
-        .then((status: BluetoothStatus) => {
-          resolve({ status, reason: getBluetoothMessage(status) });
-        })
-        .catch(reject);
+    const status: BluetoothStatus =
+      await ReactNativeEpsonEposModule.pairingBluetoothPrinter();
+    return { status, reason: getBluetoothMessage(status) };
+  }
+
+  // BLUETOOTH and BLUETOOTH_ADMIN are install-time permissions: only runtime
+  // permissions can (and need to) be requested.
+  // API Level 28 or lower: ACCESS_COARSE_LOCATION
+  // API Level 29 or 30: ACCESS_FINE_LOCATION
+  // API Level 31 or higher: BLUETOOTH_SCAN and BLUETOOTH_CONNECT
+  const apiLevel = Number(Platform.Version);
+  const title = "Bluetooth Permission";
+  const message = "The app requires access to your Bluetooth for printing.";
+  const permissionsSettings: PermissionsSettings[] = [];
+
+  if (apiLevel <= 28) {
+    permissionsSettings.push({
+      permission: PermissionsAndroid.PERMISSIONS.ACCESS_COARSE_LOCATION,
+      title,
+      message,
+    });
+  } else if (apiLevel <= 30) {
+    permissionsSettings.push({
+      permission: PermissionsAndroid.PERMISSIONS.ACCESS_FINE_LOCATION,
+      title,
+      message,
     });
   } else {
-    try {
-      // API Level 28 or lower: BLUETOOTH, BLUETOOTH_ADMIN and ACCESS_COARSE_LOCATION
-      // API Level 29 or 30: BLUETOOTH_CONNECT, BLUETOOTH_ADMIN, ACCESS_FINE_LOCATION
-      // API Level 31 or higher: BLUETOOTH_SCAN and BLUETOOTH_CONNECT
-      const apiLevel = Number(Platform.Version);
-      const permissionsSettings: PermissionsSettings[] = [];
-      if (__DEV__) {
-        console.log({ apiLevel });
-      }
+    permissionsSettings.push(
+      {
+        permission: PermissionsAndroid.PERMISSIONS.BLUETOOTH_SCAN,
+        title: "Bluetooth Scan Permission",
+        message: "The app requires access to your Bluetooth for scanning.",
+      },
+      {
+        permission: PermissionsAndroid.PERMISSIONS.BLUETOOTH_CONNECT,
+        title: "Bluetooth Connect Permission",
+        message:
+          "The app requires access to your Bluetooth for connecting to printers.",
+      },
+    );
+  }
 
-      if (apiLevel <= 28) {
-        const title = "Bluetooth Permission";
-        const message =
-          "The app requires access to your Bluetooth for printing.";
-        permissionsSettings.push(
-          ...[
-            {
-              permission: PermissionsAndroid.PERMISSIONS.BLUETOOTH,
-              title,
-              message,
-            },
-            {
-              permission: PermissionsAndroid.PERMISSIONS.BLUETOOTH_ADMIN,
-              title,
-              message,
-            },
-            {
-              permission: PermissionsAndroid.PERMISSIONS.ACCESS_COARSE_LOCATION,
-              title,
-              message,
-            },
-          ]
-        );
-      } else if (apiLevel >= 29 && apiLevel <= 30) {
-        const title = "Bluetooth Permission";
-        const message =
-          "The app requires access to your Bluetooth for printing.";
-        permissionsSettings.push(
-          ...[
-            {
-              permission: PermissionsAndroid.PERMISSIONS.BLUETOOTH_CONNECT,
-              title,
-              message,
-            },
-            {
-              permission: PermissionsAndroid.PERMISSIONS.BLUETOOTH_ADMIN,
-              title,
-              message,
-            },
-            {
-              permission: PermissionsAndroid.PERMISSIONS.ACCESS_FINE_LOCATION,
-              title,
-              message,
-            },
-          ]
-        );
-      } else {
-        permissionsSettings.push(
-          ...[
-            {
-              permission: PermissionsAndroid.PERMISSIONS.BLUETOOTH_SCAN,
-              title: "Bluetooth Scan Permission",
-              message:
-                "The app requires access to your Bluetooth for scanning.",
-            },
-            {
-              permission: PermissionsAndroid.PERMISSIONS.BLUETOOTH_CONNECT,
-              title: "Bluetooth Connect Permission",
-              message:
-                "The app requires access to your Bluetooth for connecting to printers.",
-            },
-          ]
-        );
-      }
-
-      for (const permissionSettings of permissionsSettings) {
-        if (permissionSettings.permission) {
-          const status = await PermissionsAndroid.request(
-            permissionSettings.permission,
-            {
-              title: permissionSettings.title,
-              message: permissionSettings.message,
-              buttonNegative: "Cancel",
-              buttonPositive: "OK",
-            }
-          );
-          if (status !== PermissionsAndroid.RESULTS.GRANTED) {
-            throw new Error(
-              `Bluetooth permission denied: please check your settings`
-            );
-          }
-        } else {
-          console.warn("Missing permission");
-        }
-      }
-
-      // On Android, we always returns success if we have bluetooth permissions
-      const status: BluetoothStatus = "BLUETOOTH_SUCCESS";
-      return Promise.resolve({ status, reason: getBluetoothMessage(status) });
-    } catch (err) {
-      return Promise.reject(err);
+  for (const permissionSettings of permissionsSettings) {
+    const status = await PermissionsAndroid.request(
+      permissionSettings.permission,
+      {
+        title: permissionSettings.title,
+        message: permissionSettings.message,
+        buttonNegative: "Cancel",
+        buttonPositive: "OK",
+      },
+    );
+    if (status !== PermissionsAndroid.RESULTS.GRANTED) {
+      throw new Error(
+        `Bluetooth permission denied: please check your settings`,
+      );
     }
   }
+
+  // On Android, we always returns success if we have bluetooth permissions
+  const status: BluetoothStatus = "BLUETOOTH_SUCCESS";
+  return { status, reason: getBluetoothMessage(status) };
 }
 
 export async function setValueAsync(value: string) {
@@ -288,7 +295,7 @@ export async function setValueAsync(value: string) {
 const emitter = ReactNativeEpsonEposModule;
 
 export function addChangeListener(
-  listener: (event: ChangeEventPayload) => void
+  listener: (event: ChangeEventPayload) => void,
 ): EventSubscription {
   return emitter.addListener("onChange", listener);
 }
@@ -301,11 +308,11 @@ export {
 
 // Low level APIs
 export function addCut(): Promise<void> {
-  return ReactNativeEpsonEposModule.addCut();
+  return run(() => session.addCutUnlocked());
 }
 
 export function addFeedLine(line: number): Promise<void> {
-  return ReactNativeEpsonEposModule.addFeedLine(Math.floor(line));
+  return run(() => session.addFeedLineUnlocked(line));
 }
 
 interface AddImageProps {
@@ -318,51 +325,46 @@ export function addImage({
   width,
   height,
 }: AddImageProps): Promise<void> {
-  return ReactNativeEpsonEposModule.addImage(
-    base64,
-    Math.floor(width),
-    Math.floor(height)
-  );
+  return run(() => session.addImageUnlocked(base64, width, height));
 }
 
 export function addText(text: string): Promise<void> {
-  return ReactNativeEpsonEposModule.addText(text);
+  return run(() => session.addTextUnlocked(text));
 }
 
 export function addTextAlign(
-  textAlign: "left" | "right" | "center"
+  textAlign: "left" | "right" | "center",
 ): Promise<void> {
-  const align = textAlign === "left" ? 0 : textAlign === "right" ? 2 : 1;
-  return ReactNativeEpsonEposModule.addTextAlign(align);
+  return run(() => session.addTextAlignUnlocked(textAlign));
 }
 
 export function addTextSize(width: number, height: number): Promise<void> {
-  return ReactNativeEpsonEposModule.addTextSize(
-    Math.floor(width),
-    Math.floor(height)
-  );
+  return run(() => session.addTextSizeUnlocked(width, height));
 }
 
 export function clearBuffer(): Promise<void> {
-  return ReactNativeEpsonEposModule.clearBuffer();
+  return run(() => session.clearBufferUnlocked());
 }
 
 export function beginTransaction(): Promise<void> {
-  return ReactNativeEpsonEposModule.beginTransaction();
+  return run(() => session.beginTransactionUnlocked());
 }
 
 export function endTransaction(): Promise<void> {
-  return ReactNativeEpsonEposModule.endTransaction();
+  return run(() => session.endTransactionUnlocked());
 }
 
+/** Sends the command buffer. Connects first if needed. */
 export function sendData(): Promise<void> {
-  return ReactNativeEpsonEposModule.sendData();
+  return run(() => session.sendDataUnlocked());
 }
 
+/** Connects to the printer. Resolves immediately when already connected. */
 export function connect(): Promise<void> {
-  return ReactNativeEpsonEposModule.connect();
+  return run(() => session.connectUnlocked({ allowCleanupRetry: true }));
 }
 
+/** Disconnects, waiting for the current job to finish printing. */
 export function disconnect(): Promise<void> {
-  return ReactNativeEpsonEposModule.disconnect();
+  return run(() => session.disconnectUnlocked());
 }
