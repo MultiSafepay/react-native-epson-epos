@@ -7,7 +7,7 @@ const NativeView: React.ComponentType<ReactNativeEpsonEposViewProps> =
   requireNativeViewManager("ReactNativeEpsonEpos");
 
 export default function ReactNativeEpsonEposView(
-  props: ReactNativeEpsonEposViewProps
+  props: ReactNativeEpsonEposViewProps,
 ) {
   return <NativeView {...props} />;
 }

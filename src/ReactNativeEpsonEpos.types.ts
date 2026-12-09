@@ -34,7 +34,12 @@ export type PrinterSeriesName =
   | "SERIES_TM_M50"
   | "SERIES_TM_T88VII"
   | "SERIES_TM_L90LFC"
-  | "SERIES_TM_L100";
+  | "SERIES_TM_L100"
+  | "SERIES_TM_P20II"
+  | "SERIES_TM_P80II"
+  | "SERIES_TM_M50II"
+  | "SERIES_TM_M55"
+  | "SERIES_TM_U220II";
 
 export type PrinterLanguage =
   | "LANG_EN"
