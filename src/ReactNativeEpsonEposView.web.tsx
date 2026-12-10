@@ -3,7 +3,7 @@ import * as React from "react";
 import { ReactNativeEpsonEposViewProps } from "./ReactNativeEpsonEpos.types";
 
 export default function ReactNativeEpsonEposView(
-  props: ReactNativeEpsonEposViewProps
+  props: ReactNativeEpsonEposViewProps,
 ) {
   return (
     <div>

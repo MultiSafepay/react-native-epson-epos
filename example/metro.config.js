@@ -1,24 +1,27 @@
 /* eslint-disable no-undef */
-// Learn more https://docs.expo.io/guides/customizing-metro
+// Learn more https://docs.expo.dev/guides/customizing-metro
 const { getDefaultConfig } = require("expo/metro-config");
 const path = require("path");
 
 const config = getDefaultConfig(__dirname);
 
-// npm v7+ will install ../node_modules/react-native because of peerDependencies.
-// To prevent the incompatible react-native bewtween ./node_modules/react-native and ../node_modules/react-native,
-// excludes the one from the parent folder when bundling.
+const libraryRoot = path.resolve(__dirname, "..");
+const escape = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+// The library source lives in ../src and is bundled from there. Its own
+// node_modules hold the library's dev tooling (another Expo SDK, React and
+// expo-modules-core), which must never reach the app: a second copy of
+// expo-modules-core or React breaks the app at launch. Block the whole folder
+// so the library's imports (react, react-native, expo-modules-core) resolve
+// from this app's node_modules.
 config.resolver.blockList = [
   ...Array.from(config.resolver.blockList ?? []),
-  new RegExp(path.resolve("..", "node_modules", "react-native")),
+  new RegExp(`^${escape(path.join(libraryRoot, "node_modules"))}[\\\\/]`),
 ];
 
-config.resolver.nodeModulesPaths = [
-  path.resolve(__dirname, "./node_modules"),
-  path.resolve(__dirname, "../node_modules"),
-];
+config.resolver.nodeModulesPaths = [path.resolve(__dirname, "node_modules")];
 
-config.watchFolders = [path.resolve(__dirname, "..")];
+config.watchFolders = [libraryRoot];
 
 config.transformer.getTransformOptions = async () => ({
   transform: {

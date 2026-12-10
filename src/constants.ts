@@ -1,151 +1,132 @@
-/* eslint-disable @typescript-eslint/no-unused-vars */
-// @ts-ignore - These constants are extracted but used through re-export
-import ReactNativeEpsonEposModule from "./ReactNativeEpsonEposModule";
+import { Platform } from "react-native";
 
-// @ts-ignore - All destructured elements are intentionally extracted as constants
-const {
-  SERIES_TM_M10,
-  SERIES_TM_M30,
-  SERIES_TM_M30II,
-  SERIES_TM_M30III,
-  SERIES_TM_P20,
-  SERIES_TM_P60,
-  SERIES_TM_P60II,
-  SERIES_TM_P80,
-  SERIES_TM_T20,
-  SERIES_TM_T60,
-  SERIES_TM_T70,
-  SERIES_TM_T81,
-  SERIES_TM_T82,
-  SERIES_TM_T83,
-  SERIES_TM_T88,
-  SERIES_TM_T90,
-  SERIES_TM_T90KP,
-  SERIES_TM_U220,
-  SERIES_TM_U330,
-  SERIES_TM_L90,
-  SERIES_TM_H6000,
-  SERIES_TM_T83III,
-  SERIES_TM_T100,
-  SERIES_TS_100,
-  SERIES_TM_M50,
-  SERIES_TM_T88VII,
-  SERIES_TM_L90LFC,
-  SERIES_TM_L100,
+import type {
+  PrinterLanguage,
+  PrinterSeriesName,
+} from "./ReactNativeEpsonEpos.types";
 
-  COMMAND_ADD_TEXT,
-  COMMAND_ADD_NEW_LINE,
-  COMMAND_ADD_TEXT_STYLE,
-  COMMAND_ADD_TEXT_SIZE,
-  COMMAND_ADD_TEXT_SMOOTH,
-  COMMAND_ADD_ALIGN,
-  COMMAND_ADD_IMAGE_BASE_64,
-  COMMAND_ADD_IMAGE_ASSET,
-  COMMAND_ADD_IMAGE,
-  COMMAND_ADD_BARCODE,
-  COMMAND_ADD_QRCODE,
-  COMMAND_ADD_CUT,
-  COMMAND_ADD_DATA,
-  COMMAND_ADD_PULSE,
-  ALIGN_LEFT,
-  ALIGN_RIGHT,
-  ALIGN_CENTER,
-  TRUE,
-  FALSE,
+/**
+ * Native values of the Epson printer series constants, per platform.
+ *
+ * IMPORTANT: these values are NOT the same on iOS and Android, and they are
+ * NOT a simple 0..N sequence. Previous versions of this library passed the
+ * index of a TypeScript enum to the native `setupPrinter`, which configured
+ * most printers with the wrong model (e.g. a TM-T20 was set up as a TM-T70,
+ * a TM-T88 as a TM-T90KP and a TM-m50 as a TM-T88VII).
+ *
+ * Verified against the Epson ePOS SDK 2.35.0 shipped with this package:
+ * - iOS: `enum Epos2PrinterSeries` in `ios/PrinterSDK/.../ePOS2.h`
+ * - Android: `com.epson.epos2.printer.Printer.TM_*` in `android/libs/ePOS2.jar`
+ */
+const IOS_SERIES: Record<PrinterSeriesName, number> = {
+  SERIES_TM_M10: 0,
+  SERIES_TM_M30: 1,
+  SERIES_TM_P20: 2,
+  SERIES_TM_P60: 3,
+  SERIES_TM_P60II: 4,
+  SERIES_TM_P80: 5,
+  SERIES_TM_T20: 6,
+  SERIES_TM_T60: 7,
+  SERIES_TM_T70: 8,
+  SERIES_TM_T81: 9,
+  SERIES_TM_T82: 10,
+  SERIES_TM_T83: 11,
+  SERIES_TM_T88: 12,
+  SERIES_TM_T90: 13,
+  SERIES_TM_T90KP: 14,
+  SERIES_TM_U220: 15,
+  SERIES_TM_U330: 16,
+  SERIES_TM_L90: 17,
+  SERIES_TM_H6000: 18,
+  SERIES_TM_T83III: 19,
+  SERIES_TM_T100: 20,
+  SERIES_TM_M30II: 21,
+  SERIES_TS_100: 22,
+  SERIES_TM_M50: 23,
+  SERIES_TM_T88VII: 24,
+  SERIES_TM_L90LFC: 25,
+  SERIES_TM_L100: 26,
+  SERIES_TM_P20II: 27,
+  SERIES_TM_P80II: 28,
+  SERIES_TM_M30III: 29,
+  SERIES_TM_M50II: 30,
+  SERIES_TM_M55: 31,
+  SERIES_TM_U220II: 32,
+};
 
-  LANG_EN,
-  LANG_JA,
-  LANG_ZH_CN,
-  LANG_ZH_TW,
-  LANG_KO,
-  LANG_TH,
-  LANG_VI,
-  LANG_MULTI,
+const ANDROID_SERIES: Record<PrinterSeriesName, number> = {
+  SERIES_TM_M10: 0,
+  SERIES_TM_M30: 1,
+  SERIES_TM_P20: 2,
+  SERIES_TM_P60: 3,
+  SERIES_TM_P60II: 4,
+  SERIES_TM_P80: 5,
+  SERIES_TM_T20: 6,
+  SERIES_TM_T60: 7,
+  SERIES_TM_T70: 8,
+  SERIES_TM_T81: 9,
+  SERIES_TM_T82: 10,
+  SERIES_TM_T83: 11,
+  SERIES_TM_T88: 12,
+  SERIES_TM_T90: 13,
+  SERIES_TM_T90KP: 14,
+  SERIES_TM_U220: 15,
+  SERIES_TM_U330: 16,
+  SERIES_TM_L90: 17,
+  SERIES_TM_H6000: 18,
+  SERIES_TM_T83III: 19,
+  SERIES_TM_T100: 20,
+  SERIES_TM_M30II: 22,
+  SERIES_TS_100: 23,
+  SERIES_TM_M50: 24,
+  SERIES_TM_T88VII: 25,
+  SERIES_TM_L90LFC: 26,
+  SERIES_TM_L100: 28,
+  SERIES_TM_P20II: 30,
+  SERIES_TM_P80II: 31,
+  SERIES_TM_M30III: 32,
+  SERIES_TM_M50II: 33,
+  SERIES_TM_M55: 34,
+  SERIES_TM_U220II: 35,
+};
 
-  BARCODE_UPC_A,
-  BARCODE_UPC_E,
-  BARCODE_EAN13,
-  BARCODE_JAN13,
-  BARCODE_EAN8,
-  BARCODE_JAN8,
-  BARCODE_CODE39,
-  BARCODE_ITF,
-  BARCODE_CODABAR,
-  BARCODE_CODE93,
-  BARCODE_CODE128,
-  BARCODE_GS1_128,
-  BARCODE_GS1_DATABAR_OMNIDIRECTIONAL,
-  BARCODE_GS1_DATABAR_TRUNCATED,
-  BARCODE_GS1_DATABAR_LIMITED,
-  BARCODE_GS1_DATABAR_EXPANDED,
-  BARCODE_CODE128_AUTO,
-  HRI_NONE,
-  HRI_ABOVE,
-  HRI_BELOW,
-  HRI_BOTH,
-  LEVEL_L,
-  LEVEL_M,
-  LEVEL_Q,
-  LEVEL_H,
-  SYMBOL_QRCODE_MODEL_1,
-  SYMBOL_QRCODE_MODEL_2,
-  SYMBOL_QRCODE_MICRO,
+/** Language constants are identical on both platforms (0..7). */
+export const PRINTER_LANGUAGE: Record<PrinterLanguage, number> = {
+  LANG_EN: 0,
+  LANG_JA: 1,
+  LANG_ZH_CN: 2,
+  LANG_ZH_TW: 3,
+  LANG_KO: 4,
+  LANG_TH: 5,
+  LANG_VI: 6,
+  LANG_MULTI: 7,
+};
 
-  COLOR_1,
-  COLOR_2,
-  COLOR_3,
-  COLOR_4,
+export const PRINTER_SERIES_NAMES = Object.keys(
+  IOS_SERIES,
+) as PrinterSeriesName[];
 
-  MODE_MONO,
-  MODE_GRAY16,
-  MODE_MONO_HIGH_DENSITY,
+export const DEFAULT_SERIES: PrinterSeriesName = "SERIES_TM_T20";
+export const DEFAULT_LANGUAGE: PrinterLanguage = "LANG_EN";
 
-  HALFTONE_DITHER,
-  HALFTONE_ERROR_DIFFUSION,
-  HALFTONE_THRESHOLD,
-
-  DRAWER_2PIN,
-  DRAWER_5PIN,
-} = ReactNativeEpsonEposModule.getConstants();
-
-export enum PRINTER_LANGUAGE {
-  LANG_EN,
-  LANG_JA,
-  LANG_ZH_CN,
-  LANG_ZH_TW,
-  LANG_KO,
-  LANG_TH,
-  LANG_VI,
-  LANG_MULTI,
+export function isPrinterSeriesName(
+  value: unknown,
+): value is PrinterSeriesName {
+  return (
+    typeof value === "string" &&
+    Object.prototype.hasOwnProperty.call(IOS_SERIES, value)
+  );
 }
 
-export enum PRINTER_SERIES {
-  SERIES_TM_M10,
-  SERIES_TM_M30,
-  SERIES_TM_M30II,
-  SERIES_TM_M30III,
-  SERIES_TM_P20,
-  SERIES_TM_P60,
-  SERIES_TM_P60II,
-  SERIES_TM_P80,
-  SERIES_TM_T20,
-  SERIES_TM_T60,
-  SERIES_TM_T70,
-  SERIES_TM_T81,
-  SERIES_TM_T82,
-  SERIES_TM_T83,
-  SERIES_TM_T88,
-  SERIES_TM_T90,
-  SERIES_TM_T90KP,
-  SERIES_TM_U220,
-  SERIES_TM_U330,
-  SERIES_TM_L90,
-  SERIES_TM_H6000,
-  SERIES_TM_T83III,
-  SERIES_TM_T100,
-  SERIES_TS_100,
-  SERIES_TM_M50,
-  SERIES_TM_T88VII,
-  SERIES_TM_L90LFC,
-  SERIES_TM_L100,
+/**
+ * Returns the value the native Epson SDK expects for the given series on the
+ * current platform.
+ */
+export function getNativeSeriesValue(
+  seriesName: PrinterSeriesName,
+  platform: string = Platform.OS,
+): number {
+  const table = platform === "android" ? ANDROID_SERIES : IOS_SERIES;
+  const value = table[seriesName];
+  return typeof value === "number" ? value : table[DEFAULT_SERIES];
 }
