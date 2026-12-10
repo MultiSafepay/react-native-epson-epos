@@ -14,7 +14,10 @@
  * - Reuses the connection across jobs and closes it after `idleDisconnectMs`
  *   so other terminals can use a shared printer.
  * - Reconnects and replays a job when the connection dropped, with backoff.
- * - Waits for the previous job to finish printing before sending the next.
+ * - Waits for the previous job to finish printing before sending the next,
+ *   and sends tickets queued meanwhile for the same printer in one go.
+ * - Merges consecutive text and feed commands, and drops repeated style
+ *   commands, so a ticket needs fewer native calls.
  * - Connects by IP instead of MAC when possible, and re-discovers the printer
  *   by MAC when its IP changed (DHCP).
  */
@@ -29,6 +32,7 @@ import {
   isPrinterSeriesName,
 } from "./constants";
 import { EpsonPrinterError, isConnectionError, toPrinterError } from "./errors";
+import { MAX_ESTIMATE_MS, statsForCommands } from "./printTime";
 import {
   addCutUnlocked,
   addFeedLineUnlocked,
@@ -36,12 +40,15 @@ import {
   addTextAlignUnlocked,
   addTextSizeUnlocked,
   addTextUnlocked,
+  clearBufferIfNeededUnlocked,
   clearBufferUnlocked,
   connectUnlocked,
   DiscoveredPrinter,
   disconnectUnlocked,
   discoverUnlocked,
+  estimateJobMs,
   getLastActivityAt,
+  getSettleFactor,
   getSnapshot,
   hasPendingBuffer,
   lock,
@@ -49,12 +56,21 @@ import {
   resolveTarget,
   sendDataUnlocked,
   sendRawDataUnlocked,
+  setPrintSpeed,
   setSettleFactor,
   setupUnlocked,
   subscribe as subscribeSession,
+  waitUntilIdle,
 } from "./session";
 import { getPrinterLanguage, getPrinterSeriesByName, sleep } from "./utils";
-import { validateTarget } from "./validation";
+import {
+  LIMITS,
+  validateFeedLine,
+  validateImage,
+  validateTarget,
+  validateText,
+  validateTextSize,
+} from "./validation";
 
 export type PrintCommand =
   | { type: "text"; text: string }
@@ -134,6 +150,20 @@ export interface PrinterManagerOptions {
    * 0 disables it. Default 1.
    */
   settleFactor: number;
+  /**
+   * Print speed (mm/s) measured on your printer, used for the wait between
+   * tickets instead of the rated speed of its series. Default: from the series.
+   */
+  printSpeedMmPerSec?: number;
+  /**
+   * Tickets for the same printer that are queued while the previous one
+   * prints are sent together, up to this many per send. 1 disables it.
+   * If such a send fails and is retried, all its tickets are sent again.
+   * Default 5.
+   */
+  maxBatchJobs: number;
+  /** Estimated print time a batched send may not exceed. Default 6000 ms. */
+  maxBatchPrintMs: number;
   logger?: (
     level: LogLevel,
     message: string,
@@ -144,6 +174,8 @@ export interface PrinterManagerOptions {
 export interface JobResult {
   attempts: number;
   durationMs: number;
+  /** Number of tickets sent together with this one (1 = sent alone). */
+  batchSize: number;
 }
 
 const DEFAULT_OPTIONS: PrinterManagerOptions = {
@@ -155,6 +187,8 @@ const DEFAULT_OPTIONS: PrinterManagerOptions = {
   rediscover: true,
   discoveryTimeoutMs: 4000,
   settleFactor: 1,
+  maxBatchJobs: 5,
+  maxBatchPrintMs: 6000,
 };
 
 const REDISCOVERY_COOLDOWN_MS = 60000;
@@ -163,6 +197,14 @@ const REDISCOVERY_COOLDOWN_MS = 60000;
 interface Selection {
   printer: PrinterConfig;
   target: string;
+  /** Order in which selections were made (see `moved`). */
+  seq: number;
+}
+
+/** Where a printer moved to, and when (selection order) that was found. */
+interface Move {
+  target: string;
+  seq: number;
 }
 
 interface Job {
@@ -171,6 +213,19 @@ interface Job {
   build: () => Promise<void>;
   /** Sends the buffer. */
   send: () => Promise<void>;
+  /** Tickets in this job (more than one when batched). Default 1. */
+  size?: () => number;
+}
+
+/** A print() call waiting in the queue. */
+interface PrintRequest {
+  /** Position in the shared lock queue (see AsyncLock.issued). */
+  ticket: number;
+  selection: Selection | null;
+  commands: PrintCommand[];
+  taken: boolean;
+  resolve: (result: JobResult) => void;
+  reject: (error: unknown) => void;
 }
 
 function invalidArgument(message: string) {
@@ -193,6 +248,99 @@ function validateCommands(commands: unknown): PrintCommand[] {
   return commands as PrintCommand[];
 }
 
+/**
+ * Rewrites a ticket with fewer native calls and the same output:
+ * consecutive texts and feeds are merged, and align/textSize commands that
+ * repeat the current value are dropped. Also validates every value, so a
+ * dropped command can never hide an invalid one and an invalid ticket is
+ * rejected before it is queued.
+ */
+export function optimizeCommands(commands: PrintCommand[]): PrintCommand[] {
+  const out: PrintCommand[] = [];
+  let align: string | null = null;
+  let size: string | null = null;
+  for (const command of commands) {
+    const last = out[out.length - 1];
+    switch (command.type) {
+      case "text": {
+        const text = validateText(command.text);
+        if (
+          last?.type === "text" &&
+          last.text.length + text.length <= LIMITS.textMaxLength
+        ) {
+          out[out.length - 1] = { type: "text", text: last.text + text };
+        } else {
+          out.push({ type: "text", text });
+        }
+        break;
+      }
+      case "align": {
+        if (!["left", "center", "right"].includes(command.align)) {
+          throw invalidArgument("print: invalid align");
+        }
+        if (command.align !== align) {
+          out.push({ type: "align", align: command.align });
+          align = command.align;
+        }
+        break;
+      }
+      case "textSize": {
+        const [width, height] = validateTextSize(command.width, command.height);
+        const key = `${width}x${height}`;
+        if (key !== size) {
+          out.push({ type: "textSize", width, height });
+          size = key;
+        }
+        break;
+      }
+      case "feed": {
+        const lines = validateFeedLine(command.lines);
+        if (last?.type === "feed" && last.lines + lines <= LIMITS.feedLineMax) {
+          out[out.length - 1] = { type: "feed", lines: last.lines + lines };
+        } else {
+          out.push({ type: "feed", lines });
+        }
+        break;
+      }
+      case "image": {
+        // Checked here so an invalid ticket fails alone, not with its batch.
+        const image = validateImage(
+          command.base64,
+          command.width,
+          command.height,
+        );
+        out.push({ type: "image", ...image });
+        break;
+      }
+      default:
+        out.push(command);
+    }
+  }
+  return out;
+}
+
+/**
+ * Commands that separate a batched ticket from the next one, so the next one
+ * prints as if it had been sent alone: end a line the ticket left open, and
+ * put the style it changed back to the defaults.
+ */
+function separatorAfter(commands: PrintCommand[]): PrintCommand[] {
+  const reset: PrintCommand[] = [];
+  const lastContent = [...commands]
+    .reverse()
+    .find((command) => command.type !== "align" && command.type !== "textSize");
+  if (lastContent?.type === "text" && !lastContent.text.endsWith("\n")) {
+    reset.push({ type: "text", text: "\n" });
+  }
+  if (commands.some((command) => command.type === "align")) {
+    reset.push({ type: "align", align: "left" });
+  }
+  if (commands.some((command) => command.type === "textSize")) {
+    reset.push({ type: "textSize", width: 1, height: 1 });
+  }
+  return reset;
+}
+
 async function applyCommand(command: PrintCommand) {
   switch (command.type) {
     case "text":
@@ -208,6 +356,25 @@ async function applyCommand(command: PrintCommand) {
     case "cut":
       return addCutUnlocked();
   }
+}
+
+function positiveOr(value: unknown, fallback: number): number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 1
+    ? value
+    : fallback;
+}
+
+function seriesOf(printer: PrinterConfig): PrinterSeriesName {
+  return isPrinterSeriesName(printer.seriesName)
+    ? printer.seriesName
+    : getPrinterSeriesByName(printer.name);
+}
+
+/** Identifies the native printer setup a selection needs. */
+function nativeConfigKey(selection: Selection | null): string | null {
+  if (!selection) return null;
+  const { printer, target } = selection;
+  return `${target}|${seriesOf(printer)}|${printer.language ?? DEFAULT_LANGUAGE}`;
 }
 
 export class PrinterManager {
@@ -229,6 +396,14 @@ export class PrinterManager {
   private lastRediscoveryAt = 0;
   private listeners = new Set<(state: PrinterManagerState) => void>();
   private busy = false;
+  /** print() calls not yet sent, in queue order. */
+  private pendingPrints: PrintRequest[] = [];
+  /**
+   * Printers found at a new address: "<MAC>|<old target>" -> new target.
+   * Jobs queued before the move still hold the old target.
+   */
+  private moved = new Map<string, Move>();
+  private selectionSeq = 0;
 
   constructor(options: Partial<PrinterManagerOptions> = {}) {
     this.configure(options);
@@ -239,8 +414,19 @@ export class PrinterManager {
   }
 
   configure(options: Partial<PrinterManagerOptions>) {
-    this.options = { ...this.options, ...options };
+    const merged = { ...this.options, ...options };
+    // A missing or invalid limit must not turn batching into "unlimited".
+    merged.maxBatchJobs = positiveOr(
+      Math.floor(merged.maxBatchJobs),
+      DEFAULT_OPTIONS.maxBatchJobs,
+    );
+    merged.maxBatchPrintMs = positiveOr(
+      merged.maxBatchPrintMs,
+      DEFAULT_OPTIONS.maxBatchPrintMs,
+    );
+    this.options = merged;
     setSettleFactor(this.options.settleFactor);
+    setPrintSpeed(this.options.printSpeedMmPerSec);
   }
 
   getOptions(): Readonly<PrinterManagerOptions> {
@@ -321,22 +507,29 @@ export class PrinterManager {
 
   /** Prints a receipt. Resolves once the printer accepted the job. */
   print(commands: PrintCommand[]): Promise<JobResult> {
-    let validated: PrintCommand[];
+    let optimized: PrintCommand[];
     try {
-      validated = validateCommands(commands);
+      optimized = optimizeCommands(validateCommands(commands));
     } catch (error) {
       return Promise.reject(error);
     }
-    return this.runJob({
-      name: "print",
-      build: async () => {
-        await clearBufferUnlocked();
-        for (const command of validated) {
-          await applyCommand(command);
-        }
-      },
-      send: sendDataUnlocked,
+    const request: PrintRequest = {
+      ticket: lock.issued,
+      // Bind the job to the printer selected now, not when it reaches the queue.
+      selection: this.selection(),
+      commands: optimized,
+      taken: false,
+      resolve: () => {},
+      reject: () => {},
+    };
+    const result = new Promise<JobResult>((resolve, reject) => {
+      request.resolve = resolve;
+      request.reject = reject;
     });
+    this.pendingPrints.push(request);
+    // Errors reach the caller through `result`.
+    this.enqueue(() => this.printBatch(request)).catch(() => {});
+    return result;
   }
 
   openCashDrawer(): Promise<JobResult> {
@@ -372,98 +565,206 @@ export class PrinterManager {
 
   private selection(): Selection | null {
     return this.printer && this.target
-      ? { printer: this.printer, target: this.target }
+      ? {
+          printer: this.printer,
+          target: this.target,
+          seq: (this.selectionSeq += 1),
+        }
       : null;
   }
 
   private runJob(job: Job): Promise<JobResult> {
     // Bind the job to the printer selected now, not when it reaches the queue.
     const selection = this.selection();
-    return this.enqueue(async () => {
-      this.busy = true;
-      this.cancelIdleTimer();
-      const startedAt = Date.now();
-      let maxAttempts = Math.max(1, Math.floor(this.options.maxAttempts));
-      let connectFailures = 0;
-      let attempt = 0;
+    return this.enqueue(() => this.executeJob(job, selection));
+  }
 
-      try {
-        for (;;) {
-          attempt += 1;
-          let phase: "connect" | "build" | "send" = "connect";
-          try {
-            await this.ensureConnected(selection, attempt > 1);
-            phase = "build";
-            this.setStatus("printing");
-            await job.build();
-            phase = "send";
-            await job.send();
-            await clearBufferUnlocked().catch(() => {});
-
-            const durationMs = Date.now() - startedAt;
-            this.stats.jobsSucceeded += 1;
-            this.stats.lastJobMs = durationMs;
-            this.lastError = null;
-            this.log("info", `${job.name} succeeded`, {
-              attempts: attempt,
-              durationMs,
-            });
-            return { attempts: attempt, durationMs };
-          } catch (rawError) {
-            const error = toPrinterError(rawError, job.name);
-            this.lastError = error;
-            this.log(
-              "warn",
-              `${job.name} attempt ${attempt} failed in ${phase}`,
-              {
-                code: error.code,
-                message: error.message,
-              },
-            );
-
-            if (phase === "connect") {
-              connectFailures += 1;
-              if (
-                connectFailures >= 2 &&
-                selection &&
-                (await this.rediscover(selection))
-              ) {
-                // The printer moved to a new IP: give it one more try.
-                maxAttempts = Math.max(maxAttempts, attempt + 1);
+  /**
+   * Runs a print() request, together with the print() requests queued right
+   * behind it for the same printer. Caller must hold the lock.
+   */
+  private async printBatch(leader: PrintRequest): Promise<void> {
+    if (leader.taken) {
+      // Already sent as part of an earlier batch.
+      return;
+    }
+    this.take(leader);
+    const batch = [leader];
+    let collected = false;
+    try {
+      const result = await this.executeJob(
+        {
+          name: "print",
+          build: async () => {
+            if (!collected) {
+              collected = true;
+              // Wait for the previous ticket first, so every ticket queued
+              // meanwhile can join this send instead of waiting its own turn.
+              await waitUntilIdle();
+              batch.push(...this.collectBatch(leader));
+            }
+            await clearBufferIfNeededUnlocked();
+            for (let index = 0; index < batch.length; index += 1) {
+              if (index > 0) {
+                for (const command of separatorAfter(
+                  batch[index - 1].commands,
+                )) {
+                  await applyCommand(command);
+                }
+              }
+              for (const command of batch[index].commands) {
+                await applyCommand(command);
               }
             }
+          },
+          send: sendDataUnlocked,
+          size: () => batch.length,
+        },
+        leader.selection,
+      );
+      batch.forEach((request) => request.resolve(result));
+    } catch (error) {
+      batch.forEach((request) => request.reject(error));
+    }
+  }
 
-            const canRetry =
-              attempt < maxAttempts &&
-              error.retryable &&
-              error.code !== "ERR_NATIVE_TIMEOUT" &&
-              (phase !== "send" || this.options.retrySend);
-            if (!canRetry) {
-              throw error;
-            }
+  private take(request: PrintRequest) {
+    request.taken = true;
+    const index = this.pendingPrints.indexOf(request);
+    if (index >= 0) this.pendingPrints.splice(index, 1);
+  }
 
-            if (getSnapshot().connected && isConnectionError(error)) {
-              // Start the next attempt from a clean connection.
-              await disconnectUnlocked().catch(() => {});
+  /**
+   * The print() requests directly behind `leader` in the lock queue (no other
+   * task in between, so the order of everything else is kept) for the same
+   * printer, within the batch limits.
+   */
+  private collectBatch(leader: PrintRequest): PrintRequest[] {
+    const maxJobs = Math.max(1, Math.floor(this.options.maxBatchJobs));
+    const key = nativeConfigKey(leader.selection);
+    if (maxJobs <= 1 || !key || !leader.selection) return [];
+    const printer = { seriesName: seriesOf(leader.selection.printer) };
+    // Compare what will actually be waited after the send: scaled by the
+    // settle factor (never below the unscaled time) and capped at 15 s.
+    const scale = Math.max(1, getSettleFactor());
+    const budgetMs = Math.min(this.options.maxBatchPrintMs, MAX_ESTIMATE_MS);
+    const estimate = (request: PrintRequest) =>
+      estimateJobMs(statsForCommands(request.commands), printer) * scale;
+
+    const batch: PrintRequest[] = [];
+    let ticket = leader.ticket;
+    let printMs = estimate(leader);
+    for (const candidate of this.pendingPrints) {
+      if (batch.length + 1 >= maxJobs) break;
+      if (candidate.ticket !== ticket + 1) break;
+      if (candidate.selection) this.followMove(candidate.selection);
+      if (nativeConfigKey(candidate.selection) !== key) break;
+      const candidateMs = estimate(candidate);
+      if (printMs + candidateMs > budgetMs) break;
+      batch.push(candidate);
+      ticket = candidate.ticket;
+      printMs += candidateMs;
+    }
+    batch.forEach((request) => this.take(request));
+    if (batch.length > 0) {
+      this.log("debug", "sending queued tickets together", {
+        tickets: batch.length + 1,
+        estimatedPrintMs: printMs,
+      });
+    }
+    return batch;
+  }
+
+  /** Runs a job with reconnects and retries. Caller must hold the lock. */
+  private async executeJob(
+    job: Job,
+    selection: Selection | null,
+  ): Promise<JobResult> {
+    this.busy = true;
+    this.cancelIdleTimer();
+    const startedAt = Date.now();
+    let maxAttempts = Math.max(1, Math.floor(this.options.maxAttempts));
+    let connectFailures = 0;
+    let attempt = 0;
+
+    try {
+      for (;;) {
+        attempt += 1;
+        let phase: "connect" | "build" | "send" = "connect";
+        try {
+          await this.ensureConnected(selection, attempt > 1);
+          phase = "build";
+          this.setStatus("printing");
+          await job.build();
+          phase = "send";
+          await job.send();
+          await clearBufferUnlocked().catch(() => {});
+
+          const durationMs = Date.now() - startedAt;
+          const batchSize = job.size?.() ?? 1;
+          this.stats.jobsSucceeded += batchSize;
+          this.stats.lastJobMs = durationMs;
+          this.lastError = null;
+          this.log("info", `${job.name} succeeded`, {
+            attempts: attempt,
+            durationMs,
+            batchSize,
+          });
+          return { attempts: attempt, durationMs, batchSize };
+        } catch (rawError) {
+          const error = toPrinterError(rawError, job.name);
+          this.lastError = error;
+          this.log(
+            "warn",
+            `${job.name} attempt ${attempt} failed in ${phase}`,
+            {
+              code: error.code,
+              message: error.message,
+            },
+          );
+
+          if (phase === "connect") {
+            connectFailures += 1;
+            if (
+              connectFailures >= 2 &&
+              selection &&
+              (await this.rediscover(selection))
+            ) {
+              // The printer moved to a new IP: give it one more try.
+              maxAttempts = Math.max(maxAttempts, attempt + 1);
             }
-            this.stats.retries += 1;
-            this.setStatus("recovering");
-            await sleep(this.backoff(attempt));
           }
+
+          const canRetry =
+            attempt < maxAttempts &&
+            error.retryable &&
+            error.code !== "ERR_NATIVE_TIMEOUT" &&
+            (phase !== "send" || this.options.retrySend);
+          if (!canRetry) {
+            throw error;
+          }
+
+          if (getSnapshot().connected && isConnectionError(error)) {
+            // Start the next attempt from a clean connection.
+            await disconnectUnlocked().catch(() => {});
+          }
+          this.stats.retries += 1;
+          this.setStatus("recovering");
+          await sleep(this.backoff(attempt));
         }
-      } catch (error) {
-        this.stats.jobsFailed += 1;
-        this.log("error", `${job.name} failed`, {
-          code: (error as EpsonPrinterError).code,
-          attempts: attempt,
-        });
-        throw error;
-      } finally {
-        this.busy = false;
-        this.refreshIdleStatus();
-        this.scheduleIdleDisconnect();
       }
-    });
+    } catch (error) {
+      this.stats.jobsFailed += job.size?.() ?? 1;
+      this.log("error", `${job.name} failed`, {
+        code: (error as EpsonPrinterError).code,
+        attempts: attempt,
+      });
+      throw error;
+    } finally {
+      this.busy = false;
+      this.refreshIdleStatus();
+      this.scheduleIdleDisconnect();
+    }
   }
 
   private async ensureConnected(selection: Selection | null, isRetry = false) {
@@ -474,10 +775,9 @@ export class PrinterManager {
         { operation: "connect", retryable: false },
       );
     }
+    this.followMove(selection);
     const { printer, target } = selection;
-    const seriesName = isPrinterSeriesName(printer.seriesName)
-      ? printer.seriesName
-      : getPrinterSeriesByName(printer.name);
+    const seriesName = seriesOf(printer);
     await setupUnlocked(
       target,
       getNativeSeriesValue(seriesName),
@@ -535,6 +835,7 @@ export class PrinterManager {
       return false;
     }
     this.log("info", "printer found at a new address", { target });
+    this.recordMove(mac, selection.target, target);
     const updated = { ...printer, ip: match.ip, target };
     // Only update the selection if the user did not pick another printer meanwhile.
     if (this.printer === printer) {
@@ -545,6 +846,38 @@ export class PrinterManager {
     selection.target = target;
     this.emit();
     return true;
+  }
+
+  /** Remembers that the printer with this MAC moved from one target to another. */
+  private recordMove(mac: string, from: string, to: string) {
+    // Only selections made until now can still point at the old address.
+    const seq = this.selectionSeq + 1;
+    // Moving back to an earlier address must not leave a loop behind.
+    this.moved.delete(`${mac}|${to}`);
+    for (const [key, move] of this.moved) {
+      if (key.startsWith(`${mac}|`) && move.target === from) {
+        this.moved.set(key, { target: to, seq: move.seq });
+      }
+    }
+    this.moved.set(`${mac}|${from}`, { target: to, seq });
+  }
+
+  /**
+   * Points a selection made before its printer moved to the new address. A
+   * selection made after the move is used as given: the app chose it.
+   */
+  private followMove(selection: Selection) {
+    const mac = selection.printer.mac?.toUpperCase();
+    const move = mac && this.moved.get(`${mac}|${selection.target}`);
+    if (!move || selection.seq >= move.seq) return;
+    const target = move.target;
+    if (target === selection.target) return;
+    selection.printer = {
+      ...selection.printer,
+      ip: target.replace(/^TCP:/i, ""),
+      target,
+    };
+    selection.target = target;
   }
 
   private backoff(attempt: number) {

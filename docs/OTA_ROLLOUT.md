@@ -129,11 +129,27 @@ or duplicated tickets are visible on paper. It reports tickets/min and job times
 (p50/p95); **Stop** stops sending new tickets (up to 10 already queued still print).
 
 **Wait between tickets.** After each send the library waits for an estimated print time
-(300 ms + 30 ms per line + 1 ms per image dot row + 500 ms per cut) before sending the
-next ticket, because a send during printing fails with `ERR_PROCESSING`. The estimate is
-conservative: a receipt with the logo waits 1.8 s, so throughput is set by this wait,
-not by the printer. Scenario 4b finds the lowest factor that prints without retries;
-apps can then set it with `printerManager.configure({ settleFactor })`.
+before sending the next ticket, because a send during printing fails with
+`ERR_PROCESSING`. The estimate (`src/printTime.ts`) is the paper length of the ticket
+divided by the print speed, plus 300 ms per job and 340 ms per cut. The default speed,
+125 mm/s, gives the same wait as the previous release (300 ms + 30 ms per line + 1 ms per
+image dot row + 500 ms per cut): a receipt with the logo waits about 1.8 s. TM-P mobile
+printers (100 mm/s) wait longer; impact printers keep the 6x wait of the previous
+release. Rated speeds are not used to shorten it, because
+printers run below their rated speed on dense images and an early send costs a retry
+and a reconnect.
+
+`printerManager` also sends the tickets queued for the same printer while the previous
+one prints in one send (up to `maxBatchJobs`, default 5, and `maxBatchPrintMs`,
+default 6 s), so a burst waits once per batch instead of once per ticket. If a batched
+send fails and is retried, all its tickets print again (scenario 4c). The legacy API
+does not batch.
+
+Scenario 4b finds the lowest factor that prints without retries (run it with
+`maxBatchJobs: 1` to measure the per-ticket wait alone). Apps can then shorten the wait
+with `printerManager.configure({ printSpeedMmPerSec: 125 / factor })`, or with
+`settleFactor`, which also scales the fixed costs. A 1,500-row receipt on a printer
+measured at 250 mm/s waits about 1.5 s instead of 2.3 s.
 
 Tune `idleDisconnectMs` from scenario 9. Use `0` (keep the connection open) when each
 printer is used by only one terminal, which gives the fastest prints.

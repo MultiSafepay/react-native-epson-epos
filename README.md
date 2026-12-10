@@ -121,6 +121,9 @@ Options (`printerManager.configure({...})`):
 | `rediscover` | `true` | Look the printer up by MAC when it stops answering (IP changed) |
 | `discoveryTimeoutMs` | `4000` | Discovery duration |
 | `settleFactor` | `1` | Scales the wait for the previous ticket to finish printing (`0` disables) |
+| `printSpeedMmPerSec` | `125` (100 for TM-P; impact printers wait 6x) | Print speed measured on your printer (see `docs/OTA_ROLLOUT.md`, scenario 4b); a higher value shortens that wait |
+| `maxBatchJobs` | `5` | Tickets for the same printer queued while the previous one prints are sent together, up to this many. `1` disables it. A retried batch prints all its tickets again |
+| `maxBatchPrintMs` | `6000` | Maximum estimated print time of one batched send |
 | `logger` | – | `(level, message, data) => void` |
 
 ## Low-level API
