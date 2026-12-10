@@ -25,6 +25,14 @@ import { Platform } from "react-native";
 import type { PrinterPortType } from "./ReactNativeEpsonEpos.types";
 import NativeModule from "./ReactNativeEpsonEposModule";
 import { EpsonPrinterError, isRetryableCode, toPrinterError } from "./errors";
+import {
+  PaperStats,
+  addFeedToStats,
+  addImageToStats,
+  addTextToStats,
+  emptyPaperStats,
+  estimatePrintMs as estimatePaperMs,
+} from "./printTime";
 import { sleep } from "./utils";
 import {
   validateBytes,
@@ -60,12 +68,19 @@ type Listener = (snapshot: SessionSnapshot) => void;
 export class AsyncLock {
   private tail: Promise<unknown> = Promise.resolve();
   private depth = 0;
+  private count = 0;
 
   get pending(): number {
     return this.depth;
   }
 
+  /** Queue position the next `run` call gets (0, 1, 2, ...). */
+  get issued(): number {
+    return this.count;
+  }
+
   run<T>(task: () => Promise<T>): Promise<T> {
+    this.count += 1;
     this.depth += 1;
     const result = this.tail.then(task, task);
     this.tail = result.then(
@@ -86,29 +101,6 @@ const DEFAULT_CALL_TIMEOUT_MS = 15000;
 const DISCONNECT_DEADLINE_MS = 10000;
 /** A connect failure faster than this was rejected immediately (not a timeout). */
 const FAST_FAILURE_MS = 1500;
-const MAX_SETTLE_MS = 15000;
-
-interface BufferStats {
-  textLines: number;
-  imageDots: number;
-  feedLines: number;
-  cuts: number;
-  bytes: number;
-}
-
-const emptyStats = (): BufferStats => ({
-  textLines: 0,
-  imageDots: 0,
-  feedLines: 0,
-  cuts: 0,
-  bytes: 0,
-});
-
-const IMPACT_SERIES = new Set([
-  "SERIES_TM_U220",
-  "SERIES_TM_U220II",
-  "SERIES_TM_U330",
-]);
 
 const state = {
   target: null as string | null,
@@ -116,6 +108,11 @@ const state = {
   seriesName: null as string | null,
   lang: null as number | null,
   configured: false,
+  /**
+   * The last native setup failed: the next one must run in full. (Android
+   * drops its Printer object before creating the new one, so none is left.)
+   */
+  mustSetup: false,
   connected: false,
   /** A send failed: the native connection may still be open (see send()). */
   uncertain: false,
@@ -123,15 +120,19 @@ const state = {
   bufferDirty: false,
   /** The native layer wiped a non-empty buffer (iOS connect/disconnect). */
   bufferLost: false,
+  /** The native buffer is known to be empty (false when unsure). */
+  bufferEmpty: false,
   /** Epoch ms of the last native call, used by the idle disconnect. */
   lastActivityAt: 0,
   busyUntil: 0,
   nativeTimeoutMs: null as number | null,
   /** Timeout used for connect/discovery by the low-level API (setTimeout). */
   userTimeoutMs: 5000,
-  buffer: emptyStats(),
+  buffer: emptyPaperStats(),
   /** Multiplier applied to the print duration estimate (0 disables it). */
   settleFactor: 1,
+  /** Measured print speed that replaces the per-series table. */
+  printSpeedMmPerSec: null as number | null,
 };
 
 const listeners = new Set<Listener>();
@@ -139,7 +140,7 @@ const listeners = new Set<Listener>();
 export function getSnapshot(): SessionSnapshot {
   return {
     target: state.target,
-    configured: state.configured,
+    configured: state.configured && !state.mustSetup,
     connected: state.connected,
     busyUntil: state.busyUntil,
   };
@@ -156,7 +157,7 @@ export function hasPendingBuffer(): boolean {
 }
 
 function resetBuffer() {
-  state.buffer = emptyStats();
+  state.buffer = emptyPaperStats();
   state.bufferDirty = false;
 }
 
@@ -231,27 +232,45 @@ export function getUserTimeout(): number {
   return state.userTimeoutMs;
 }
 
+export function getSettleFactor(): number {
+  return state.settleFactor;
+}
+
 export function setSettleFactor(factor: number) {
   state.settleFactor = Number.isFinite(factor) && factor >= 0 ? factor : 1;
 }
 
-/**
- * Estimates how long the printer needs to print the current buffer.
- * The native layer does not report job completion (onPtrReceive is only
- * logged), so this keeps the next send from hitting ERR_PROCESSING.
- */
-function estimatePrintMs(stats: BufferStats): number {
-  if (state.settleFactor === 0) return 0;
-  const lines = stats.textLines + stats.feedLines;
-  let ms =
-    300 + lines * 30 + stats.imageDots + stats.cuts * 500 + stats.bytes / 10;
-  if (state.seriesName && IMPACT_SERIES.has(state.seriesName)) {
-    ms *= 6;
-  }
-  return Math.min(MAX_SETTLE_MS, Math.round(ms * state.settleFactor));
+export function setPrintSpeed(mmPerSec: number | null | undefined) {
+  state.printSpeedMmPerSec =
+    typeof mmPerSec === "number" && Number.isFinite(mmPerSec) && mmPerSec > 0
+      ? mmPerSec
+      : null;
 }
 
-async function waitUntilIdle() {
+/**
+ * Estimated print time of a job on the given printer, without the settle
+ * factor (see printTime.ts).
+ */
+export function estimateJobMs(
+  stats: PaperStats,
+  printer: { seriesName?: string | null },
+): number {
+  return estimatePaperMs(stats, {
+    seriesName: printer.seriesName,
+    mmPerSec: state.printSpeedMmPerSec,
+  });
+}
+
+function estimatePrintMs(stats: PaperStats): number {
+  return estimatePaperMs(stats, {
+    seriesName: state.seriesName,
+    mmPerSec: state.printSpeedMmPerSec,
+    factor: state.settleFactor,
+  });
+}
+
+/** Waits until the previous job is estimated to have finished printing. */
+export async function waitUntilIdle() {
   const wait = state.busyUntil - Date.now();
   if (wait > 0) {
     await sleep(wait);
@@ -271,6 +290,7 @@ export async function setupUnlocked(
   const validTarget = validateTarget("setupPrinter", target);
   const sameConfig =
     state.configured &&
+    !state.mustSetup &&
     state.target === validTarget &&
     state.series === series &&
     state.lang === lang;
@@ -280,7 +300,7 @@ export async function setupUnlocked(
   // native disconnect did not complete. Keep the existing object instead.
   if (sameConfig) {
     // Native setup always cleared the command buffer; apps rely on it as a reset.
-    await clearBufferUnlocked();
+    await clearBufferIfNeededUnlocked();
     return;
   }
 
@@ -300,9 +320,14 @@ export async function setupUnlocked(
     await disconnectUnlocked().catch(() => {});
   }
 
+  // If this fails, the next setup (even for the same printer) must not be
+  // skipped. `configured` stays as it is, so the cleanup of a connection that
+  // may still be open keeps working.
+  state.mustSetup = true;
   await callNative("setupPrinter", () =>
     NativeModule.setupPrinter(validTarget, series, lang),
   );
+  state.mustSetup = false;
   state.target = validTarget;
   state.series = series;
   state.seriesName = seriesName ?? null;
@@ -310,6 +335,7 @@ export async function setupUnlocked(
   state.configured = true;
   resetBuffer();
   state.bufferLost = false;
+  state.bufferEmpty = true;
   setConnected(false);
 }
 
@@ -442,16 +468,32 @@ export async function disconnectUnlocked(): Promise<void> {
 }
 
 export async function clearBufferUnlocked(): Promise<void> {
+  state.bufferEmpty = false;
   await callNative("clearBuffer", () => NativeModule.clearBuffer());
   resetBuffer();
   state.bufferLost = false;
+  state.bufferEmpty = true;
+}
+
+/** Skips the native call when the buffer is known to be empty already. */
+export async function clearBufferIfNeededUnlocked(): Promise<void> {
+  if (state.bufferEmpty && !state.bufferDirty && !state.bufferLost) {
+    return;
+  }
+  await clearBufferUnlocked();
+}
+
+/** Marks the native buffer as (possibly) holding commands. */
+function markDirty() {
+  state.bufferDirty = true;
+  state.bufferEmpty = false;
 }
 
 export async function addTextUnlocked(text: string) {
   const value = validateText(text);
-  state.bufferDirty = true;
+  markDirty();
   await callNative("addText", () => NativeModule.addText(value));
-  state.buffer.textLines += Math.max(1, value.split("\n").length - 1);
+  addTextToStats(state.buffer, value);
 }
 
 export async function addTextAlignUnlocked(align: "left" | "right" | "center") {
@@ -467,21 +509,22 @@ export async function addTextAlignUnlocked(align: "left" | "right" | "center") {
   }
   // Native mapping: 0 = left, 1 = center, 2 = right
   const value = align === "left" ? 0 : align === "right" ? 2 : 1;
-  state.bufferDirty = true;
+  markDirty();
   await callNative("addTextAlign", () => NativeModule.addTextAlign(value));
 }
 
 export async function addTextSizeUnlocked(width: number, height: number) {
   const [w, h] = validateTextSize(width, height);
-  state.bufferDirty = true;
+  markDirty();
   await callNative("addTextSize", () => NativeModule.addTextSize(w, h));
+  state.buffer.textHeight = h;
 }
 
 export async function addFeedLineUnlocked(line: number) {
   const value = validateFeedLine(line);
-  state.bufferDirty = true;
+  markDirty();
   await callNative("addFeedLine", () => NativeModule.addFeedLine(value));
-  state.buffer.feedLines += value;
+  addFeedToStats(state.buffer, value);
 }
 
 export async function addImageUnlocked(
@@ -490,15 +533,15 @@ export async function addImageUnlocked(
   height: number,
 ) {
   const image = validateImage(base64, width, height);
-  state.bufferDirty = true;
+  markDirty();
   await callNative("addImage", () =>
     NativeModule.addImage(image.base64, image.width, image.height),
   );
-  state.buffer.imageDots += image.height;
+  addImageToStats(state.buffer, image.height);
 }
 
 export async function addCutUnlocked() {
-  state.bufferDirty = true;
+  markDirty();
   await callNative("addCut", () => NativeModule.addCut());
   state.buffer.cuts += 1;
 }
@@ -514,7 +557,7 @@ export async function endTransactionUnlocked() {
 async function send(
   operation: string,
   fn: () => Promise<unknown>,
-  stats: BufferStats,
+  stats: PaperStats,
 ): Promise<void> {
   if (!state.connected) {
     // A buffer is already queued natively: do not let the iOS cleanup wipe it.
@@ -529,6 +572,8 @@ async function send(
     );
   }
   await waitUntilIdle();
+  // Native send keeps the buffer, and raw data / drawer pulses append to it.
+  state.bufferEmpty = false;
   try {
     await callNative(operation, fn, DEFAULT_CALL_TIMEOUT_MS + NATIVE_GRACE_MS);
   } catch (error) {
@@ -643,15 +688,18 @@ export function __resetSessionForTests() {
   state.seriesName = null;
   state.lang = null;
   state.configured = false;
+  state.mustSetup = false;
   state.connected = false;
   state.uncertain = false;
   state.bufferDirty = false;
   state.bufferLost = false;
+  state.bufferEmpty = false;
   state.lastActivityAt = 0;
   state.busyUntil = 0;
   state.nativeTimeoutMs = null;
   state.userTimeoutMs = 5000;
-  state.buffer = emptyStats();
+  state.buffer = emptyPaperStats();
   state.settleFactor = 1;
+  state.printSpeedMmPerSec = null;
   listeners.clear();
 }

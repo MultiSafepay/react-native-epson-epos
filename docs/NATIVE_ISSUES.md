@@ -40,9 +40,11 @@ queued. The print result (paper out, cover open, offline, success) arrives later
 - JS cannot tell whether a job actually printed.
 - The next `sendData` sent while the printer is still printing fails with `ERR_PROCESSING`,
   and the native error path then clears the buffer and disconnects (N4).
-- **JS workaround:** the library estimates how long each job takes to print and waits
-  that long before the next send or disconnect. If `ERR_PROCESSING` still happens, the
-  job is retried with backoff.
+- **JS workaround:** the library estimates how long each job takes to print (paper
+  length divided by a conservative print speed, see `src/printTime.ts`) and waits
+  that long before the next send or disconnect. `printerManager` sends tickets queued
+  meanwhile together, so a burst waits once per batch instead of once per ticket. If
+  `ERR_PROCESSING` still happens, the job is retried with backoff.
 - **Native fix:** keep the `sendData` promise open until `onPtrReceive` fires, and
   resolve or reject it with the `code` and `PrinterStatusInfo` (add a timeout).
   Optionally emit a JS event with the status.

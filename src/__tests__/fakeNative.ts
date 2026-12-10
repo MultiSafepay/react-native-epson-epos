@@ -10,6 +10,8 @@
  * - sendData while the previous job prints fails with ERR_PROCESSING, then
  *   natively clears the buffer and tries to disconnect.
  * - setupPrinter drops the old Printer without disconnecting it (leak).
+ * - Android setupPrinter drops the old Printer before creating the new one,
+ *   so a failed setup leaves no printer at all.
  */
 import { Platform } from "react-native";
 
@@ -40,6 +42,8 @@ export const sim = {
   discovery: [] as Record<string, string>[],
   calls: [] as string[],
   hungCalls: 0,
+  /** Make the next N setupPrinter calls fail. */
+  failSetup: 0,
 };
 
 export function resetSim() {
@@ -62,6 +66,7 @@ export function resetSim() {
   sim.discovery = [];
   sim.calls = [];
   sim.hungCalls = 0;
+  sim.failSetup = 0;
 }
 
 const isIos = () => Platform.OS === "ios";
@@ -163,6 +168,17 @@ export const fakeNativeModule = {
   setupPrinter: async (target: string, series: number) => {
     sim.calls.push("setupPrinter");
     if (sim.connected) sim.leakedConnections += 1;
+    if (sim.failSetup > 0) {
+      sim.failSetup -= 1;
+      sim.connected = false;
+      sim.printerObjects = 0;
+      throw nativeError(
+        "setupPrinter",
+        "ERR_MEMORY",
+        "ERROR_PRINTER_NOT_FOUND",
+        "did fail to set up the printer",
+      );
+    }
     sim.connected = false;
     sim.nativeFlag = false;
     sim.printerObjects += 1;
